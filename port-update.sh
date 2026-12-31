@@ -15,6 +15,12 @@ trap "echo Caught SIGTERM, exiting; exit 0" TERM
 : "${MAX_RECONNECTS:=5}"
 : "${RECONNECT_COOLDOWN_SEC:=3600}"
 : "${PORT_TEST_INTERVAL_SEC:=3600}"
+# Compare the address the port is forwarded on with the one traffic leaves from, and when
+# they differ test the port at once instead of a round later, moving on after that one
+# closed test: off unless asked for, and part of the above
+: "${ADDRESS_CHECK:=false}"
+: "${NATPMP_GATEWAY:=10.2.0.1}"
+: "${EGRESS_IP_URL:=https://ipinfo.io/ip}"
 
 echo "Starting transmission-gluetun-port-update"
 
@@ -59,6 +65,14 @@ if [ "$RECONNECT_ON_CLOSED_PORT" = "true" ]; then
     echo "MAX_RECONNECTS=$MAX_RECONNECTS"
     echo "RECONNECT_COOLDOWN_SEC=$RECONNECT_COOLDOWN_SEC"
     echo "PORT_TEST_INTERVAL_SEC=$PORT_TEST_INTERVAL_SEC"
+    echo "ADDRESS_CHECK=$ADDRESS_CHECK"
+    if [ "$ADDRESS_CHECK" = "true" ]; then
+        echo "NATPMP_GATEWAY=$NATPMP_GATEWAY"
+        echo "EGRESS_IP_URL=$EGRESS_IP_URL"
+    fi
+elif [ "$ADDRESS_CHECK" = "true" ]; then
+    echo "ADDRESS_CHECK=true does nothing without RECONNECT_ON_CLOSED_PORT=true, ignoring it"
+    ADDRESS_CHECK=false
 fi
 
 transmission_base_url="http://$TRANSMISSION_RPC_HOST:$TRANSMISSION_RPC_PORT/transmission/rpc"
@@ -78,6 +92,7 @@ cooldown_until=0          # do not reconnect before this time
 vpn_start_pending=0       # a stop was sent and the start has not yet been accepted
 startup_probe_pending=0   # Gluetun did not answer the "make sure it runs" asked at start
 vpn_code="000"            # HTTP status of the last VPN status request
+addr_state="unknown"      # ADDRESS_CHECK for the current port: match, differ or unknown
 
 # Prints a Transmission RPC session id, or nothing when Transmission does not answer.
 transmission_session() {
@@ -130,6 +145,83 @@ gluetun_vpn_status() {
     [ -n "$vpn_code" ] || vpn_code="000"
 }
 
+# Prints $1 if it is an IPv4 address in its plain form (four numbers from 0 to 255, no
+# leading zeros), nothing otherwise. Addresses are compared as text further down, so
+# anything else must not get that far.
+plain_ipv4() {
+    case "$1" in ''|*[!0-9.]*|.*|*.|*..*) return 0 ;; esac
+    pi_ifs=$IFS
+    IFS=.
+    set -f
+    # shellcheck disable=SC2086  # split on the dots on purpose
+    set -- $1
+    set +f
+    IFS=$pi_ifs
+    [ "$#" -eq 4 ] || return 0
+    for pi_octet in "$@"; do
+        case "$pi_octet" in 0?*|????*) return 0 ;; esac
+        [ "$pi_octet" -le 255 ] || return 0
+    done
+    echo "$1.$2.$3.$4"
+}
+
+# Prints the public address the VPN server forwards ports on, or nothing. Asked of the
+# server's NAT-PMP gateway with the "what is your public address" request (RFC 6886,
+# opcode 0), which makes and changes no mapping. The reply is 12 bytes: version 0, opcode
+# 128, a two-byte result code (0 is success), four bytes of time, four of address.
+# Anything else is no answer: od reads 13 bytes at most, so a longer reply shows as 13.
+forwarding_address() {
+    fa_bytes=$(printf '\000\000' | nc -u -w 3 "$NATPMP_GATEWAY" 5351 2> /dev/null | od -An -v -tu1 -N 13 | tr -s ' \n' ' ')
+    set -f
+    # shellcheck disable=SC2086  # split on purpose: one number per byte
+    set -- $fa_bytes
+    set +f
+    [ "$#" -eq 12 ] || return 0
+    [ "$1" = "0" ] && [ "$2" = "128" ] && [ "$3" = "0" ] && [ "$4" = "0" ] || return 0
+    plain_ipv4 "$9.${10}.${11}.${12}"
+}
+
+# Prints the address the tunnel's traffic leaves from, as an outside service sees it, or
+# nothing. This container shares Gluetun's network, so the request goes through the VPN.
+# An answer is one plain IPv4 address from a transfer curl calls complete. The reply
+# passes through head, which keeps a long one short; curl's exit status goes round head
+# on a descriptor of its own, so nothing in the reply can stand in for it or push it out
+# of reach. What arrives must be exactly two words, the address and "curl=0", in either
+# order: a reply that carries a "curl=0" of its own makes three and is no answer.
+egress_address() {
+    ea_reply=$( { { curl -s -f -m 8 "$EGRESS_IP_URL" 2> /dev/null; printf '\ncurl=%s\n' "$?" >&3; } | head -c 64 | tr '\r' '\n'; } 3>&1 )
+    set -f
+    # shellcheck disable=SC2086  # split on purpose: the address and curl's status
+    set -- $ea_reply
+    set +f
+    [ "$#" -eq 2 ] || return 0
+    if [ "$1" = "curl=0" ]; then plain_ipv4 "$2"; elif [ "$2" = "curl=0" ]; then plain_ipv4 "$1"; fi
+}
+
+# Compares the two and leaves match, differ or unknown in addr_state. A port forwarded on
+# one address is not expected to answer on another, and the other is the one trackers and
+# peers are told. That is a strong sign and not proof, so a difference only brings the
+# port test forward (see the main loop); it never replaces it. Unknown (either question
+# unanswered) changes nothing at all. A fourth value, tested, is set elsewhere once the
+# port has tested open: from then on the addresses are not asked about for this port.
+check_addresses() {
+    addr_state="unknown"
+    [ "$ADDRESS_CHECK" = "true" ] || return 0
+    ca_forward=$(forwarding_address)
+    ca_egress=$(egress_address)
+    if [ -z "$ca_forward" ] || [ -z "$ca_egress" ]; then
+        echo "Address check: no answer (forwarded on ${ca_forward:-?}, traffic leaves from ${ca_egress:-?}), leaving it to the port test"
+        return 0
+    fi
+    if [ "$ca_forward" = "$ca_egress" ]; then
+        addr_state="match"
+        echo "Address check: the port is forwarded on $ca_forward, the address traffic leaves from"
+    else
+        addr_state="differ"
+        echo "Address check: the port is forwarded on $ca_forward but traffic leaves from $ca_egress"
+    fi
+}
+
 # Stops the VPN and starts it again, which makes Gluetun pick another server.
 # Returns 0 when both went through, 2 when the API key may not do this, 1 otherwise.
 # A stop that is not followed by an accepted start leaves vpn_start_pending set, and the
@@ -156,6 +248,53 @@ reconnect_vpn() {
     return 1
 }
 
+# Asks Gluetun for another server, within the limits: not during a pause, and at most
+# MAX_RECONNECTS times in a row before a pause of RECONNECT_COOLDOWN_SEC. Called when
+# the port has tested closed often enough, and with ADDRESS_CHECK after one closed test
+# on a server whose two addresses differ. Expects the time in $now, as read before the
+# test that led here. A pause that starts here is counted from this moment, not from
+# $now: the test, or a slow refusal from Gluetun, would otherwise come off it.
+ask_for_another_server() {
+    if [ "$now" -lt "$cooldown_until" ]; then
+        # Still closed on a port that changed during the pause: wait the pause out.
+        next_port_test=$cooldown_until
+        return 0
+    fi
+    if [ "$reconnect_count" -ge "$MAX_RECONNECTS" ]; then
+        echo "$reconnect_count reconnects did not open the port, leaving the VPN alone for $RECONNECT_COOLDOWN_SEC sec"
+        cooldown_until=$(( $(date +%s) + RECONNECT_COOLDOWN_SEC ))
+        next_port_test=$cooldown_until
+        reconnect_count=0
+        closed_count=0
+        return 0
+    fi
+
+    reconnect_count=$((reconnect_count+1))
+    echo "Asking Gluetun for another server (reconnect $reconnect_count of $MAX_RECONNECTS)"
+    reconnect_vpn
+    case $? in
+        0)
+            echo "Reconnect asked for, waiting for the new port"
+            current_port="0"
+            port_state="unknown"
+            closed_count=0
+            addr_state="unknown"
+            ;;
+        2)
+            echo "Gluetun refused: this API key's role may not use PUT /v1/vpn/status"
+            echo "Add \"PUT /v1/vpn/status\" to the role's routes in Gluetun's auth config and restart Gluetun"
+            echo "Not asking again for $RECONNECT_COOLDOWN_SEC sec"
+            cooldown_until=$(( $(date +%s) + RECONNECT_COOLDOWN_SEC ))
+            next_port_test=$cooldown_until
+            reconnect_count=0
+            closed_count=0
+            ;;
+        *)
+            echo "Reconnect failed, trying again next round"
+            ;;
+    esac
+}
+
 # Called once the port has been in place for a round. Tests it, and after
 # CLOSED_CHECKS_BEFORE_RECONNECT closed results in a row asks Gluetun for another server,
 # at most MAX_RECONNECTS times before leaving the VPN alone for RECONNECT_COOLDOWN_SEC.
@@ -170,6 +309,8 @@ check_port_open() {
             port_state="open"
             closed_count=0
             reconnect_count=0
+            # The port works here, whatever the addresses said: no shortcut for it later.
+            addr_state="tested"
             # Open stays open on the same server: look again only now and then.
             next_port_test=$((now + PORT_TEST_INTERVAL_SEC))
             ;;
@@ -197,45 +338,20 @@ check_port_open() {
             port_state="closed"
             closed_count=$((closed_count+1))
             echo "Port $current_port tests closed ($closed_count of $CLOSED_CHECKS_BEFORE_RECONNECT)"
-            [ "$closed_count" -ge "$CLOSED_CHECKS_BEFORE_RECONNECT" ] || return 0
-
-            if [ "$now" -lt "$cooldown_until" ]; then
-                # Still closed on a port that changed during the pause: wait the pause out.
-                next_port_test=$cooldown_until
-                return 0
+            # With ADDRESS_CHECK, read the two addresses again unless they matched or the
+            # port has tested open before: a reading from when the port was set may be
+            # missing, or an hour old after a pause. A difference seen now, next to a
+            # closed test, is enough; without one the count goes on as usual.
+            if [ "$ADDRESS_CHECK" = "true" ]; then
+                case "$addr_state" in
+                    unknown|differ) check_addresses ;;
+                esac
             fi
-            if [ "$reconnect_count" -ge "$MAX_RECONNECTS" ]; then
-                echo "$reconnect_count reconnects did not open the port, leaving the VPN alone for $RECONNECT_COOLDOWN_SEC sec"
-                cooldown_until=$((now + RECONNECT_COOLDOWN_SEC))
-                next_port_test=$cooldown_until
-                reconnect_count=0
-                closed_count=0
-                return 0
+            if [ "$addr_state" != "differ" ]; then
+                [ "$closed_count" -ge "$CLOSED_CHECKS_BEFORE_RECONNECT" ] || return 0
             fi
 
-            reconnect_count=$((reconnect_count+1))
-            echo "Asking Gluetun for another server (reconnect $reconnect_count of $MAX_RECONNECTS)"
-            reconnect_vpn
-            case $? in
-                0)
-                    echo "Reconnect asked for, waiting for the new port"
-                    current_port="0"
-                    port_state="unknown"
-                    closed_count=0
-                    ;;
-                2)
-                    echo "Gluetun refused: this API key's role may not use PUT /v1/vpn/status"
-                    echo "Add \"PUT /v1/vpn/status\" to the role's routes in Gluetun's auth config and restart Gluetun"
-                    echo "Not asking again for $RECONNECT_COOLDOWN_SEC sec"
-                    cooldown_until=$((now + RECONNECT_COOLDOWN_SEC))
-                    next_port_test=$cooldown_until
-                    reconnect_count=0
-                    closed_count=0
-                    ;;
-                *)
-                    echo "Reconnect failed, trying again next round"
-                    ;;
-            esac
+            ask_for_another_server
             ;;
         *)
             # Transmission or its test site did not answer: not a reason to reconnect.
@@ -305,6 +421,14 @@ do
             port_state="unknown"
             closed_count=0
             next_port_test=0
+            if [ "$ADDRESS_CHECK" = "true" ]; then
+                # With the address check a port is judged the moment it is set. After a
+                # reconnect that went wrong halfway Gluetun may still hold the old port,
+                # or not have stopped at all: give it a round first, so that one bad
+                # server cannot use up every reconnect in a few seconds.
+                sleep $CHECK_INTERVAL_SEC &
+                wait $!
+            fi
         else
             # Nothing else matters while the VPN may be stopped: stay here until accepted.
             echo "Gluetun answered $vpn_code"
@@ -372,6 +496,56 @@ do
         port_state="unknown"
         closed_count=0
         next_port_test=0
+        if [ "$ADDRESS_CHECK" = "true" ]; then
+            check_addresses
+            if [ "$addr_state" = "differ" ]; then
+                now=$(date +%s)
+                if [ "$now" -lt "$cooldown_until" ]; then
+                    echo "Reconnecting is paused for another $((cooldown_until - now)) sec"
+                    next_port_test=$cooldown_until
+                else
+                    # One test now, in place of three a round apart. Open keeps the server
+                    # whatever the addresses said; only closed moves on.
+                    case "$(test_port)" in
+                        open)
+                            echo "Port $current_port tests open all the same, keeping this server"
+                            port_state="open"
+                            closed_count=0
+                            reconnect_count=0
+                            addr_state="tested"
+                            next_port_test=$(( $(date +%s) + PORT_TEST_INTERVAL_SEC ))
+                            ;;
+                        closed)
+                            # As in check_port_open: closed can mean Transmission is not on
+                            # this port after all, and that is no reason to leave a server.
+                            actual_port=$(transmission_peer_port)
+                            if [ "$actual_port" = "$current_port" ]; then
+                                echo "Port $current_port tests closed"
+                                ask_for_another_server
+                                if [ "$vpn_start_pending" = "1" ]; then
+                                    # A reconnect did not finish: straight back to asking for the start.
+                                    continue
+                                fi
+                            else
+                                case "$actual_port" in
+                                    ''|*[!0-9]*)
+                                        echo "Port $current_port tests closed, but Transmission's own port could not be read: the next round will test again"
+                                        ;;
+                                    *)
+                                        echo "Transmission is on port $actual_port, not $current_port: setting the port again"
+                                        current_port="0"
+                                        port_state="unknown"
+                                        ;;
+                                esac
+                            fi
+                            ;;
+                        *)
+                            echo "Could not test port $current_port now, the next round will"
+                            ;;
+                    esac
+                fi
+            fi
+        fi
     else
         echo "Failed updating port"
         echo "Response: $response"

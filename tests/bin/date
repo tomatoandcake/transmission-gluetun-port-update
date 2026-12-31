@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stand-in for date in tests/run.sh: the script only ever asks for seconds since the
+# epoch, and gets the pretend clock that the sleep stand-in moves on.
+cat "$FAKE_STATE/clock"

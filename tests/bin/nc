@@ -1,0 +1,31 @@
+#!/bin/sh
+# Stand-in for nc in tests/run.sh: the NAT-PMP gateway. It answers the two-byte "what is
+# your public address" request, and nothing else, with the current server's forwarding
+# address. $FAKE_NATPMP is a list of answers, one per request, the last one repeating.
+req=$(od -An -v -tu1 | tr -s ' \n' ' ')
+now=$(cat "$FAKE_STATE/clock")
+nth() { nth_i=$1; shift; [ "$nth_i" -gt "$#" ] && nth_i=$#; eval "echo \"\${$nth_i}\""; }
+c=$(( $(cat "$FAKE_STATE/natpmp_calls" 2>/dev/null || echo 0) + 1 )); echo "$c" > "$FAKE_STATE/natpmp_calls"
+# shellcheck disable=SC2086
+mode=$(nth "$c" ${FAKE_NATPMP:-yes})
+case " $* " in *" -u "*5351*) how=udp-5351 ;; *) how="unexpected arguments: $*" ;; esac
+echo "t=$now NATPMP $how request[$req] ($mode)" >> "$FAKE_STATE/calls"
+[ "$req" = " 0 0 " ] || exit 0
+n=$(cat "$FAKE_STATE/server")
+# shellcheck disable=SC2086
+entry=$(nth "$n" $FAKE_SERVERS)
+rest=${entry#*:}; fwd=${rest%%:*}
+oldifs=$IFS; IFS=.
+# shellcheck disable=SC2086
+set -- $fwd
+IFS=$oldifs
+addr="\\$(printf '%o' "$1")\\$(printf '%o' "$2")\\$(printf '%o' "$3")\\$(printf '%o' "$4")"
+# version, opcode 128, result code (two bytes), four bytes of time, the address
+case "$mode" in
+    yes)        printf "\\000\\200\\000\\000\\000\\001\\342\\100$addr" ;;
+    no)         ;;
+    short)      printf "\\000\\200\\000\\000\\000\\001\\342\\100" ;;
+    long)       printf "\\000\\200\\000\\000\\000\\001\\342\\100$addr$addr" ;;
+    badversion) printf "\\001\\200\\000\\000\\000\\001\\342\\100$addr" ;;
+    badresult)  printf "\\000\\200\\000\\003\\000\\001\\342\\100$addr" ;;
+esac

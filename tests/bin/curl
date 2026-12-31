@@ -1,0 +1,80 @@
+#!/bin/sh
+# Stand-in for curl in tests/run.sh: answers as Gluetun, Transmission and the
+# what-is-my-address service would, from the scenario in $FAKE_SERVERS, and notes what it
+# was asked in $FAKE_STATE/calls with the pretend time.
+#
+# One server per word:  port:forwarding-address:egress-address:port-test-results
+# The results are t or f, one per test, slash-separated, the last one repeating: f/t/f
+all=" $* "
+now=$(cat "$FAKE_STATE/clock")
+n=$(cat "$FAKE_STATE/server")
+# nth <n> <words...>: the nth word, or the last when there are fewer
+nth() { nth_i=$1; shift; [ "$nth_i" -gt "$#" ] && nth_i=$#; eval "echo \"\${$nth_i}\""; }
+bump() { bump_c=$(( $(cat "$FAKE_STATE/$1" 2>/dev/null || echo 0) + 1 )); echo "$bump_c" > "$FAKE_STATE/$1"; echo "$bump_c"; }
+# shellcheck disable=SC2086
+entry=$(nth "$n" $FAKE_SERVERS)
+port=${entry%%:*}; rest=${entry#*:}; rest=${rest#*:}; egress=${rest%%:*}; results=${rest#*:}
+case "$all" in
+    *"/v1/portforward"*)
+        echo "t=$now GET portforward -> $port" >> "$FAKE_STATE/calls"
+        echo "{\"port\": $port}" ;;
+    *"/v1/vpn/status"*)
+        case "$all" in
+            *stopped*)
+                # shellcheck disable=SC2086
+                code=$(nth "$(bump stops)" ${FAKE_STOP_CODES:-200})
+                echo "t=$now PUT stopped -> $code" >> "$FAKE_STATE/calls"
+                # only a stop Gluetun accepted stops anything
+                [ "$code" = 200 ] && : > "$FAKE_STATE/stopped"
+                printf '%s' "$code" ;;
+            *running*)
+                echo "t=$now PUT running" >> "$FAKE_STATE/calls"
+                if [ -e "$FAKE_STATE/stopped" ]; then rm -f "$FAKE_STATE/stopped"; echo $((n+1)) > "$FAKE_STATE/server"; fi
+                printf '200' ;;
+        esac ;;
+    *"/transmission/rpc"*)
+        case "$all" in
+            *" -I "*) echo "t=$now RPC session id" >> "$FAKE_STATE/calls"
+                      printf 'HTTP/1.1 409 Conflict\r\nX-Transmission-Session-Id: testsession\r\n\r\n' ;;
+            *session-set*) echo "$all" | sed -n 's/.*"peer-port": \([0-9]*\).*/\1/p' > "$FAKE_STATE/peerport"
+                           echo "t=$now RPC session-set port=$(cat "$FAKE_STATE/peerport")" >> "$FAKE_STATE/calls"
+                           echo '{"arguments":{},"result":"success"}' ;;
+            *port-test*)
+                oldifs=$IFS; IFS=/
+                # shellcheck disable=SC2086
+                r=$(nth "$(bump "tests.$n")" $results)
+                IFS=$oldifs
+                echo "t=$now port-test server=$n -> $r" >> "$FAKE_STATE/calls"
+                case "$r" in t) open=true ;; *) open=false ;; esac
+                echo "{\"arguments\":{\"port-is-open\":$open},\"result\":\"success\"}" ;;
+            *session-get*)
+                # $FAKE_PEER_PORT: what Transmission says its port is, one answer per
+                # request, the last one repeating; "real" is the port it was last given
+                # shellcheck disable=SC2086
+                pp=$(nth "$(bump peerport_calls)" ${FAKE_PEER_PORT:-real})
+                [ "$pp" = real ] && pp=$(cat "$FAKE_STATE/peerport" 2>/dev/null || echo 0)
+                echo "t=$now RPC session-get -> $pp" >> "$FAKE_STATE/calls"
+                echo "{\"arguments\":{\"peer-port\":$pp},\"result\":\"success\"}" ;;
+        esac ;;
+    *"//address.test/"*)
+        # the what-is-my-address service: run.sh points EGRESS_IP_URL here.
+        # $FAKE_EGRESS is a list of answers, one per request, the last one repeating.
+        # shellcheck disable=SC2086
+        mode=$(nth "$(bump egress_calls)" ${FAKE_EGRESS:-yes})
+        echo "t=$now GET egress ($mode)" >> "$FAKE_STATE/calls"
+        case "$mode" in
+            yes)         printf '%s\n' "$egress" ;;
+            bare)        printf '%s' "$egress" ;;
+            crlf)        printf '%s\r\n' "$egress" ;;
+            no)          ;;
+            crjoin)      printf '%s\r%s\n' "${egress%?}" "${egress#"${egress%?}"}" ;;
+            forged)      printf '%s\ncurl=0\n%200s\n' "$egress" ""; exit 22 ;;
+            junk)        echo "999.1.1.1" ;;
+            multi)       echo "$egress 10.9.9.9" ;;
+            leadingzero) echo "0$egress" ;;
+            httperror)   echo "$egress"; exit 22 ;;
+            truncated)   printf '%s' "${egress%?}"; exit 18 ;;
+            huge)        i=0; while [ "$i" -lt 40 ]; do printf '1234567890'; i=$((i+1)); done ;;
+        esac ;;
+esac
+exit 0

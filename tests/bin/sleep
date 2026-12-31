@@ -1,0 +1,14 @@
+#!/bin/sh
+# Stand-in for sleep in tests/run.sh: returns at once and moves the pretend clock on by
+# the time asked for. After $FAKE_ROUNDS calls it tells the script under test to stop, so
+# a run has a fixed length.
+secs=${1:-0}
+case "$secs" in ''|*[!0-9]*) secs=0 ;; esac
+echo $(( $(cat "$FAKE_STATE/clock") + secs )) > "$FAKE_STATE/clock"
+c=$(( $(cat "$FAKE_STATE/sleeps" 2>/dev/null || echo 0) + 1 ))
+echo "$c" > "$FAKE_STATE/sleeps"
+if [ "$c" -ge "$FAKE_ROUNDS" ]; then
+    kill -TERM "$(cat "$FAKE_STATE/pid" 2>/dev/null)" 2>/dev/null
+    exec /bin/sleep 1
+fi
+exit 0
