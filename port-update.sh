@@ -446,11 +446,14 @@ do
     fi
 
     echo "Checking port..."
-    new_port=$(curl -m 15 -H "X-API-Key: $GLUETUN_API_KEY" $gluetun_base_url/v1/portforward 2> /dev/null | jq .port)
+    # A missing or invalid port must not count as a successful sync.
+    port_reply=$(curl -fs -m 15 -H "X-API-Key: $GLUETUN_API_KEY" "$gluetun_base_url/v1/portforward") || port_reply=
+    new_port=$(printf '%s\n' "$port_reply" |
+        jq -s 'select(length == 1) | .[0].port | numbers | select(. >= 1 and . <= 65535 and . == floor) | floor' 2>/dev/null)
     echo "Received: $new_port"
 
-    if [ -z "$new_port" ] || [ "$new_port" = "0" ]; then
-        echo "Error: New port is empty or 0"
+    if [ -z "$new_port" ]; then
+        echo "Error: No valid forwarded port"
         error_count=$((error_count+1))
         sleep $ERROR_INTERVAL_SEC &
         wait $!
@@ -458,6 +461,8 @@ do
     fi
 
     if [ "$new_port" = "$current_port" ]; then
+        # Sync succeeded even if the separate reachability test fails.
+        error_count=0
         echo "New port is the same as current port, nothing to do"
         check_port_open
         if [ "$vpn_start_pending" = "1" ]; then
@@ -488,10 +493,12 @@ do
     echo "Sending new port to Transmission WebUI"
     set_port_data="{\"method\": \"session-set\", \"arguments\": {\"peer-port\": $new_port}}"
     echo "Sending data: $set_port_data"
-    response=$(curl -s -m 30 -u "$TRANSMISSION_RPC_USERNAME:$TRANSMISSION_RPC_PASSWORD" "$transmission_base_url" -H "X-Transmission-Session-Id: $session_id" -H "Content-Type: application/json" -d "$set_port_data")
+    response=$(curl -fs -m 30 -u "$TRANSMISSION_RPC_USERNAME:$TRANSMISSION_RPC_PASSWORD" "$transmission_base_url" -H "X-Transmission-Session-Id: $session_id" -H "Content-Type: application/json" -d "$set_port_data") || response=
 
-    if echo "$response" | grep -q '"result":"success"'; then
-    echo "Successfully updated port"
+    if printf '%s\n' "$response" | jq -es 'length == 1 and .[0].result == "success"' >/dev/null 2>&1; then
+        # A changed port needs a confirmed RPC update before the streak ends.
+        error_count=0
+        echo "Successfully updated port"
         current_port=$new_port
         port_state="unknown"
         closed_count=0

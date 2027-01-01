@@ -16,6 +16,11 @@ entry=$(nth "$n" $FAKE_SERVERS)
 port=${entry%%:*}; rest=${entry#*:}; rest=${rest#*:}; egress=${rest%%:*}; results=${rest#*:}
 case "$all" in
     *"/v1/portforward"*)
+        # Optional sequence of poll replies, independent of VPN server changes.
+        if [ -n "${FAKE_PORTS:-}" ]; then
+            # shellcheck disable=SC2086
+            port=$(nth "$(bump polls)" $FAKE_PORTS)
+        fi
         echo "t=$now GET portforward -> $port" >> "$FAKE_STATE/calls"
         echo "{\"port\": $port}" ;;
     *"/v1/vpn/status"*)
@@ -34,11 +39,21 @@ case "$all" in
         esac ;;
     *"/transmission/rpc"*)
         case "$all" in
-            *" -I "*) echo "t=$now RPC session id" >> "$FAKE_STATE/calls"
-                      printf 'HTTP/1.1 409 Conflict\r\nX-Transmission-Session-Id: testsession\r\n\r\n' ;;
-            *session-set*) echo "$all" | sed -n 's/.*"peer-port": \([0-9]*\).*/\1/p' > "$FAKE_STATE/peerport"
-                           echo "t=$now RPC session-set port=$(cat "$FAKE_STATE/peerport")" >> "$FAKE_STATE/calls"
-                           echo '{"arguments":{},"result":"success"}' ;;
+            *" -I "*)
+                echo "t=$now RPC session id" >> "$FAKE_STATE/calls"
+                if [ "${FAKE_SESSION_FAILURES:-0}" -gt 0 ] && [ "$(bump sessions)" -le "$FAKE_SESSION_FAILURES" ]; then
+                    exit 28
+                fi
+                printf 'HTTP/1.1 409 Conflict\r\nX-Transmission-Session-Id: testsession\r\n\r\n' ;;
+            *session-set*)
+                if [ "${FAKE_SET_FAILURES:-0}" -gt 0 ] && [ "$(bump sets)" -le "$FAKE_SET_FAILURES" ]; then
+                    echo "t=$now RPC session-set failed" >> "$FAKE_STATE/calls"
+                    echo '{"arguments":{},"result":"failed"}'
+                    exit 0
+                fi
+                echo "$all" | sed -n 's/.*"peer-port": \([0-9]*\).*/\1/p' > "$FAKE_STATE/peerport"
+                echo "t=$now RPC session-set port=$(cat "$FAKE_STATE/peerport")" >> "$FAKE_STATE/calls"
+                echo '{"arguments":{},"result":"success"}' ;;
             *port-test*)
                 oldifs=$IFS; IFS=/
                 # shellcheck disable=SC2086

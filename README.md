@@ -60,7 +60,7 @@ transmission-port-update:
 | `INITIAL_DELAY_SEC` | No | `10` | Seconds to wait before first port check |
 | `CHECK_INTERVAL_SEC` | No | `60` | Seconds between port checks |
 | `ERROR_INTERVAL_SEC` | No | `5` | Seconds to wait after an error |
-| `ERROR_INTERVAL_COUNT` | No | `5` | Consecutive errors before backing off to `CHECK_INTERVAL_SEC` |
+| `ERROR_INTERVAL_COUNT` | No | `5` | Consecutive port sync errors before backing off to `CHECK_INTERVAL_SEC`. A valid unchanged port or a successful Transmission update resets the count. |
 | `RECONNECT_ON_CLOSED_PORT` | No | `false` | `true` to test the port and reconnect the VPN while it tests closed |
 | `CLOSED_CHECKS_BEFORE_RECONNECT` | No | `3` | Closed results in a row, one per `CHECK_INTERVAL_SEC`, before a reconnect is asked for |
 | `MAX_RECONNECTS` | No | `5` | Reconnects in a row without the port opening before the VPN is left alone |
@@ -132,6 +132,8 @@ Tested with ProtonVPN over WireGuard.
 
 ## Tests
 
+The retry tests check the time between polls. They cover errors separated by successful polls, consecutive failures in Gluetun and Transmission, invalid port replies and recovery after a VPN restart.
+
 `sh tests/run.sh` runs the script against stand-ins for `curl`, `nc`, `sleep` and `date` and checks what it logs and what it asked for: no network, no Gluetun, no Transmission, and a pretend clock, so pauses of an hour take no time. It covers the address check in each of its outcomes, answers that are not answers, a refused stop, the pause and what follows it, and one run with the check off against the same run of version 1.1.0: every request the same, and the log the same but for the new setting's own line in the list of settings. That comparison needs the `v1.1.0` tag and is skipped outside a git clone. Run it from a folder programs may run from; on a `noexec` mount it stops and says so.
 
 ## Gluetun Authentication Setup
@@ -163,6 +165,7 @@ Releases are numbered `MAJOR.MINOR.PATCH`. Each one is a git tag (`v1.1.0`) and 
 
 | Version | What |
 |---|---|
+| `1.2.1` | Only consecutive port sync errors trigger the longer retry delay. Invalid forwarded ports are rejected before they reach Transmission. |
 | `1.2.0` | Optional address check: on a server that forwards the port on another address than traffic leaves from, the port is tested at once and the server given up after that one closed test, not after three a round apart; a pause is counted from the moment it is announced, no longer from before the test that led to it; a test script |
 | `1.1.0` | Optional reconnect when the port tests closed; documented defaults set in the script; timeouts on every request; images for amd64 and arm64 |
 | `1.0.0` | Keeps Transmission's peer port in step with Gluetun's forwarded port |

@@ -160,6 +160,45 @@ is    M "$(between M 'Starting transmission' 'setting the port again' 'Asking Gl
 is    M "$(calls M 'RPC session-set port=40001')" 2 "the port is set a second time"
 has   M "Port 40003 tests open" "the real closed test that follows does move on"
 
+# Seconds between port reads. A fifth consecutive error adds a 60-second
+# pause to the usual 5-second retry. A successful cycle waits 60 seconds.
+pollgaps() {
+    awk -F'[= ]' '/GET portforward/ {if (last) print $2-last; last=$2}' "$T/$1.state/calls" | paste -sd ' ' -
+}
+
+echo "N. a successful port update ends a run of four errors"
+run N 8 FAKE_SERVERS="$GOOD3" FAKE_PORTS="0 0 0 0 40003 0 40003"
+hasnt N "Reached maximum error count" "the isolated error gets a short retry"
+is    N "$(pollgaps N)" "5 5 5 5 60 5" "polls again five seconds later"
+
+echo "O. an unchanged port resets the counter even when the port test says closed"
+run O 14 RECONNECT_ON_CLOSED_PORT=true FAKE_SERVERS="$BAD1" FAKE_PORTS="40001 0 0 0 0 40001 0 0 0 0 0 40001"
+has   O "Port 40001 tests closed (1 of 3)" "the closed-port test ran"
+is    O "$(lines O 'Reached maximum error count (5)')" 1 "one pause after the new run of five"
+is    O "$(pollgaps O)" "60 5 5 5 5 60 5 5 5 5 65" "only the fifth consecutive error adds a pause"
+
+echo "P. consecutive failures still back off, including when Gluetun returns a port"
+check_backoff() {
+    scenario=$1; shift
+    run "$scenario" 8 FAKE_SERVERS="$GOOD3" "$@"
+    is "$scenario" "$(lines "$scenario" 'Reached maximum error count (5)')" 1 "five failures cause one pause"
+    is "$scenario" "$(pollgaps "$scenario")" "5 5 5 5 65" "the pause follows the fifth failure"
+    has "$scenario" "Successfully updated port" "recovers on the next poll"
+}
+check_backoff P-session FAKE_SESSION_FAILURES=5
+check_backoff P-set FAKE_SET_FAILURES=5
+check_backoff P-mixed FAKE_PORTS="0 0 40003" FAKE_SESSION_FAILURES=1 FAKE_SET_FAILURES=2
+check_backoff P-invalid FAKE_PORTS="null -1 65536 1.5 0 40003"
+is P-invalid "$(calls P-invalid 'RPC session-set')" 1 "only the valid port reaches Transmission"
+
+echo "Q. a successful update counts even if the VPN needs another start request"
+run Q 15 $ON FAKE_SERVERS="$BAD1 $GOOD3" FAKE_STOP_CODES="500 200" \
+    FAKE_PORTS="0 0 0 0 40001 0 0 0 0 40001 0 40003"
+has   Q "Asking Gluetun to start the VPN again" "the early restart path ran"
+is    Q "$(calls Q 'RPC session-set port=40001')" 2 "syncs the same port again after restart"
+hasnt Q "Reached maximum error count" "neither group of four carries over"
+has   Q "Port 40003 tests open" "the next server works"
+
 # With the check off the log must be what 1.1.0 wrote, line for line, bar the new setting's
 # own line in the list of settings. Needs the git tag, so it is skipped outside a clone.
 if old=$(cd "$here/.." && git show v1.1.0:port-update.sh 2> /dev/null) && [ -n "$old" ]; then
